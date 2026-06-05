@@ -1,0 +1,72 @@
+version: "3.9"
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: springboot-mysql
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: demo
+      MYSQL_USER: spring
+      MYSQL_PASSWORD: spring
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -u spring -pspring -e 'SELECT 1'"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+  app:
+    build: ./CSC8019
+    container_name: springboot-app
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/demo
+      SPRING_DATASOURCE_USERNAME: spring
+      SPRING_DATASOURCE_PASSWORD: spring
+    volumes:
+      - ./CSC8019:/app
+      - ~/.m2:/root/.m2
+    stdin_open: true
+    tty: true
+    restart: always
+
+  frontend:
+    build: ./coffeeshop
+    container_name: coffeeshop-frontend
+    depends_on:
+      - app
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./coffeeshop:/app
+      - /app/node_modules
+    stdin_open: true
+    tty: true
+
+  frontend-jenson:
+    build: ./frontend_jenson/customer
+    container_name: frontend-jenson
+    depends_on:
+      - app
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend_jenson/customer:/app
+      - /app/node_modules
+    environment:
+      - CI=false
+      - CHOKIDAR_USEPOLLING=true
+    stdin_open: true
+    tty: true
+
+volumes:
+  mysql_data:
