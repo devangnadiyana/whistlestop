@@ -1,4 +1,5 @@
-import { createContext, useContext, useState } from 'react';
+import { createContext, useCallback, useContext, useState } from 'react';
+import { BASE_URL } from '../api';
 
 const AppContext = createContext();
 
@@ -17,12 +18,13 @@ export function AppProvider({ children }) {
     () => sessionStorage.getItem('arrivalTime') || ''
   );
 
-  function setAndPersistOrderId(id) {
-    // Keep the latest order id after navigation so the progress page can fetch it again.
+  // Keep the latest order id after navigation so the progress page can fetch it again.
+  // useCallback keeps the same function between renders, so pages can list it as an effect dependency.
+  const setAndPersistOrderId = useCallback(id => {
     if (id) localStorage.setItem('currentOrderId', id);
     else localStorage.removeItem('currentOrderId');
     setCurrentOrderId(id);
-  }
+  }, []);
 
   function setAndPersistArrivalTime(time) {
     // Arrival time is session-only because it belongs to the current checkout flow.
@@ -40,7 +42,7 @@ export function AppProvider({ children }) {
   async function logout() {
     const token = localStorage.getItem('token');
     if (token) {
-      await fetch('http://localhost:8080/api/v1/auth/logout', {
+      await fetch(`${BASE_URL}/api/v1/auth/logout`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});

@@ -1,6 +1,7 @@
 import { mockMenu } from "./data/mockMenu";
 
-const BASE_URL = 'http://localhost:8080';
+// The Spring Boot API. Set REACT_APP_API_URL when it runs somewhere other than localhost:8080.
+export const BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:8080';
 
 export async function apiFetch(path, options = {}) {
   // Common wrapper for customer pages so every backend request uses the same base URL and auth header.

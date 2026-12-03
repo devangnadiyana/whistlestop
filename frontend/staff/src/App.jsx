@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import "./App.css";
 import { FiUnlock } from "react-icons/fi";
 import DashboardSidebar from "./components/DashboardSidebar";
@@ -6,9 +6,7 @@ import LoginPage from "./components/LoginPage";
 import MenuControl from "./components/MenuControl";
 import OrderCard from "./components/OrderCard";
 import OrderModal from "./components/OrderModal";
-
-
-
+import { formatOrders } from "./orderFormatting";
 
 /**
  * Sends an API request and adds the staff token when the user is logged in.
@@ -78,124 +76,30 @@ export function App() {
         return found ? !isMenuItemAvailable(found) : false;
     };
 
-    /**
-     * Converts backend order status names into CSS-friendly names.
-     */
-    function mapStatus(status) {
-        switch (status) {
-            case "NEW":
-                return "new";
-            case "ACCEPTED":
-                return "accepted";
-            case "PREPARING":
-                return "in-progress";
-            case "READY":
-                return "ready";
-            case "COLLECTED":
-                return "completed";
-            case "CANCELLED":
-                return "cancelled";
-            default:
-                return "unknown";
-        }
-    }
-
-    /**
-     * Gets the pickup time from the order response.
-     */
-    function getPickupTime(order) {
-        return order.pickupTime || order.pickUpTime || null;
-    }
-
-    /**
-     * Formats pickup time so it is easy for staff to read.
-     */
-    function formatPickupTime(time) {
-        if (!time) return "Not set";
-
-        const date = new Date(time);
-
-        if (!Number.isNaN(date.getTime())) {
-            return date.toLocaleTimeString("en-GB", {
-                timeZone: "Europe/London",
-                hour: "2-digit",
-                minute: "2-digit",
-            });
-        }
-
-        return String(time).slice(0, 5);
-    }
-
-    function getPickupSortTime(order) {
-        // Orders with a pickup time are sorted first so staff can prepare nearer collections earlier.
-        const pickupTime = getPickupTime(order);
-        const date = new Date(pickupTime);
-
-        if (pickupTime && !Number.isNaN(date.getTime())) {
-            return date.getTime();
-        }
-
-        return Number.MAX_SAFE_INTEGER;
-    }
-
-    /**
-     * Prepares backend order data for the dashboard cards.
-     */
-    function formatOrders(data) {
-        console.log("RAW:", data);
-
-        const formatted = data.map((order) => ({
-            id: order.id,
-            displayId: `#${order.id}`,
-            backendStatus: order.status,
-            status: mapStatus(order.status),
-            orderTime: new Date(order.orderTime).toLocaleTimeString("en-GB", {
-                timeZone: "Europe/London",
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-            }),
-            pickupTime: formatPickupTime(getPickupTime(order)),
-            pickupSortTime: getPickupSortTime(order),
-
-            // formatOrders
-            items:
-                order.items?.map((item) => ({
-                    name: item.menuItem?.name || item.menuItemName || "Unknown item",
-                    quantity: item.quantity,
-                    size: item.size,
-                })) || [],
-        }));
-
-        console.log("FORMATTED:", formatted);
-        return formatted.sort((a, b) => a.pickupSortTime - b.pickupSortTime);
-    }
-
-    function fetchActiveOrders() {
+    // useCallback keeps these functions the same between renders, so the effects below can depend on them.
+    const fetchActiveOrders = useCallback(() => {
         // Pull live orders from the Spring Boot staff endpoint for the dashboard.
-        apiFetch("http://localhost:8080/api/staff/orders")
+        apiFetch("/api/staff/orders")
             .then((data) => setOrders(formatOrders(data)))
             .catch((error) => console.error("Failed to load orders:", error));
-    }
+    }, []);
 
-    function fetchArchivedOrders() {
+    const fetchArchivedOrders = useCallback(() => {
         // Archive view uses a separate endpoint so completed/cancelled orders do not mix with live orders.
-        apiFetch("http://localhost:8080/api/staff/orders/archive")
+        apiFetch("/api/staff/orders/archive")
             .then((data) => setArchivedOrders(formatOrders(data)))
             .catch((error) => console.error("Failed to load archive:", error));
-    }
+    }, []);
 
-
-    function fetchMenu() {
-        apiFetch("http://localhost:8080/api/menu")
+    const fetchMenu = useCallback(() => {
+        apiFetch("/api/menu")
             .then((data) => {
-                console.log("MENU:", data);
                 setMenu(data);
                 setStockOverrides({});
                 localStorage.removeItem("stockOverrides");
             })
             .catch((error) => console.error("Failed to load menu:", error));
-    }
+    }, []);
 
     /**
      * Updates stock by changing the backend isAvailable field.
@@ -216,7 +120,7 @@ export function App() {
         const formData = new FormData();
         formData.append("isAvailable", String(isAvailable));
 
-        apiFetch(`http://localhost:8080/api/menu/${id}`, {
+        apiFetch(`/api/menu/${id}`, {
             method: "PUT",
             body: formData,
         })
@@ -241,7 +145,7 @@ export function App() {
         formData.append("category", menuForm.category);
         formData.append("itemCount", menuForm.itemCount);
 
-        return apiFetch("http://localhost:8080/api/menu", {
+        return apiFetch("/api/menu", {
             method: "POST",
             body: formData,
         })
@@ -262,7 +166,7 @@ export function App() {
 
         if (!shouldDelete) return;
 
-        apiFetch(`http://localhost:8080/api/menu/${id}`, {
+        apiFetch(`/api/menu/${id}`, {
             method: "DELETE",
         })
             .then(() => {
@@ -283,29 +187,20 @@ export function App() {
         const interval = setInterval(fetchActiveOrders, 3000);
 
         return () => clearInterval(interval);
-    }, [isLoggedIn]);
-
+    }, [isLoggedIn, fetchActiveOrders]);
 
     useEffect(() => {
         if (!isLoggedIn) return;
 
-        if (view === "archive") {
-            setActiveTab("all");
-            fetchArchivedOrders();
-        }
-
-        if (view === "staff") {
-            setActiveTab("all");
-            fetchActiveOrders();
-        }
-    }, [isLoggedIn, view]);
-
-
+        // The sidebar sets the tab together with the view, so only the data needs loading here.
+        if (view === "archive") fetchArchivedOrders();
+        if (view === "staff") fetchActiveOrders();
+    }, [isLoggedIn, view, fetchActiveOrders, fetchArchivedOrders]);
 
     useEffect(() => {
         if (!isLoggedIn) return;
         fetchMenu();
-    }, [isLoggedIn]);
+    }, [isLoggedIn, fetchMenu]);
 
 
     /**

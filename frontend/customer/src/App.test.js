@@ -1,8 +1,13 @@
 import { render, screen } from '@testing-library/react';
 import App from './App';
+import { AppProvider } from './context/AppContext';
 
-test('renders learn react link', () => {
-  render(<App />);
-  const linkElement = screen.getByText(/learn react/i);
-  expect(linkElement).toBeInTheDocument();
+test('opens on the sign-in page', () => {
+  render(
+    <AppProvider>
+      <App />
+    </AppProvider>
+  );
+
+  expect(screen.getByRole('heading', { name: /welcome/i })).toBeInTheDocument();
 });

@@ -43,7 +43,7 @@ function OrderStatusPage() {
         }
       })
       .finally(() => setLoading(false));
-  }, [currentOrderId]);
+  }, [currentOrderId, setCurrentOrderId]);
 
   // Poll every 10 seconds while order is active, so staff status changes appear without refreshing.
   useEffect(() => {
@@ -58,7 +58,7 @@ function OrderStatusPage() {
         });
     }, 10000);
     return () => clearInterval(interval);
-  }, [currentOrderId]);
+  }, [currentOrderId, setCurrentOrderId]);
 
   return (
     <main className="order-status-page">
