@@ -1,20 +1,17 @@
-# ---------- Dependency Cache Stage ----------
-FROM maven:3.9.9-eclipse-temurin-21 AS deps
-
+# Build stage: download the dependencies, then compile and package the API.
+# The tests run in CI, so they are skipped here to keep image builds quick.
+FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /app
 COPY pom.xml .
-RUN mvn dependency:go-offline -B
+RUN mvn -B -q dependency:go-offline
+COPY src ./src
+RUN mvn -B -q package -DskipTests
 
-# ---------- Run Stage ----------
-FROM maven:3.9.9-eclipse-temurin-21
-
+# Run stage: only a Java runtime and the packaged jar.
+FROM eclipse-temurin:21-jre
 WORKDIR /app
-
-# Pre-populate Maven cache so mvn spring-boot:run doesn't re-download deps
-COPY --from=deps /root/.m2 /root/.m2
-
-# Source code is provided via volume mount in docker-compose (for hot reload)
-COPY pom.xml .
-
+# The coffee hut is in the UK, so opening hours and pickup times use UK time.
+ENV TZ=Europe/London
+COPY --from=build /app/target/whistlestop.jar app.jar
 EXPOSE 8080
-CMD ["mvn", "spring-boot:run"]
+ENTRYPOINT ["java", "-jar", "app.jar"]
