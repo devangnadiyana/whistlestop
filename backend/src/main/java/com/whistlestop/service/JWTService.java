@@ -10,13 +10,19 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.Date;
 import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import io.jsonwebtoken.SignatureAlgorithm;
 
 @Service
 public class JWTService {
 
-    private static final String SECRET_KEY = "w7vQ8FhX2G9JkZ3vM1xQeL2uT0aR5bC6dE7fH8iJ9kLmNoPqRsTuVwXyZaBcDeFg";
+    /** Base64-encoded HMAC key from the jwt.secret setting (the JWT_SECRET environment variable). */
+    private final String secretKey;
+
+    public JWTService(@Value("${jwt.secret}") String secretKey) {
+        this.secretKey = secretKey;
+    }
 
     public String extractUsername(String token) {
         return extractClaim(token, Claims::getSubject);
@@ -71,7 +77,7 @@ public class JWTService {
     }
 
     private Key getSigningKey() {
-        byte[] keyBytes = Decoders.BASE64.decode(SECRET_KEY);
+        byte[] keyBytes = Decoders.BASE64.decode(secretKey);
         return Keys.hmacShaKeyFor(keyBytes);
     }
 }

@@ -12,11 +12,14 @@ import static org.assertj.core.api.Assertions.*;
 
 class JWTServiceTest {
 
+    /** Any Base64 key of at least 256 bits works; the app reads its key from JWT_SECRET. */
+    private static final String TEST_SECRET = "w7vQ8FhX2G9JkZ3vM1xQeL2uT0aR5bC6dE7fH8iJ9kLmNoPqRsTuVwXyZaBcDeFg";
+
     private JWTService jwtService;
 
     @BeforeEach
     void setUp() {
-        jwtService = new JWTService();
+        jwtService = new JWTService(TEST_SECRET);
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
