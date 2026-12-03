@@ -21,7 +21,7 @@ services:
       retries: 10
       start_period: 30s
   app:
-    build: ./CSC8019
+    build: ./backend
     container_name: springboot-app
     depends_on:
       mysql:
@@ -33,34 +33,34 @@ services:
       SPRING_DATASOURCE_USERNAME: spring
       SPRING_DATASOURCE_PASSWORD: spring
     volumes:
-      - ./CSC8019:/app
+      - ./backend:/app
       - ~/.m2:/root/.m2
     stdin_open: true
     tty: true
     restart: always
 
   frontend:
-    build: ./coffeeshop
+    build: ./frontend/staff
     container_name: coffeeshop-frontend
     depends_on:
       - app
     ports:
       - "5173:5173"
     volumes:
-      - ./coffeeshop:/app
+      - ./frontend/staff:/app
       - /app/node_modules
     stdin_open: true
     tty: true
 
   frontend-jenson:
-    build: ./frontend_jenson/customer
+    build: ./frontend/customer
     container_name: frontend-jenson
     depends_on:
       - app
     ports:
       - "3000:3000"
     volumes:
-      - ./frontend_jenson/customer:/app
+      - ./frontend/customer:/app
       - /app/node_modules
     environment:
       - CI=false

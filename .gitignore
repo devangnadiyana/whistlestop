@@ -1,8 +1,19 @@
-*.class
-.idea/
-*.iml
-out/
+# Build output
 target/
 build/
+dist/
+out/
+*.class
+coverage/
+
+# Dependencies
 node_modules/
+
+# Local settings and secrets
+.env
+
+# IDE and OS files
+.idea/
+*.iml
+.vscode/
 .DS_Store
