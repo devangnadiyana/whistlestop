@@ -1,211 +1,207 @@
 package com.whistlestop.service;
 
-import com.whistlestop.entity.*;
+import com.whistlestop.entity.MenuItem;
+import com.whistlestop.entity.MenuItemSizePrice;
+import com.whistlestop.entity.Order;
+import com.whistlestop.entity.OrderItem;
+import com.whistlestop.entity.OrderStatus;
+import com.whistlestop.entity.User;
+import com.whistlestop.exception.InvalidOrderRequestException;
 import com.whistlestop.exception.InvalidOrderStatusException;
+import com.whistlestop.exception.MenuItemNotFoundException;
+import com.whistlestop.exception.MenuItemUnavailableException;
 import com.whistlestop.exception.OrderNotFoundException;
-import com.whistlestop.repository.*;
-import java.util.List;
-import java.math.BigDecimal;
-import java.time.LocalDateTime;
-import java.time.LocalTime;
-
+import com.whistlestop.repository.MenuItemRepository;
+import com.whistlestop.repository.OrderRepository;
+import com.whistlestop.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-@Service
+import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.util.List;
 
+/**
+ * Places orders and moves them through their lifecycle.
+ *
+ * <p>Every status change in the app goes through {@link #updateOrderStatus}, whether it comes
+ * from the order API, the staff dashboard or the auto-cancel job. That one method checks the
+ * move against {@link OrderStatus}, archives finished orders and awards loyalty stamps, so the
+ * rules cannot drift apart between callers.
+ */
+@Service
 public class OrderService {
 
+    /** Staff need this long to make an order, so a pickup time must be at least this far ahead. */
+    static final int MINIMUM_NOTICE_MINUTES = 15;
+
     private final OrderRepository orderRepository;
-    private final OrderItemRepo orderItemRepo;
-    private final UserRepository userRepository;
     private final MenuItemRepository menuItemRepository;
-    private final CustomerRepository customerRepository;
-    private final StaffRepository staffRepository;
+    private final UserRepository userRepository;
+    private final Clock clock;
+    private final int loyaltyBuyCount;
+    private final LocalTime openingTime;
+    private final LocalTime closingTime;
 
-    @Value("${loyalty.buy.count}")//this is to read loyalty count rule and threshold from application.properties
-
-    private int loyaltyBuyCount;
-
-    @Value("${station.opening.hour}")//opening hours from application.properties
-    private int openingHour;
-
-    @Value("${station.closing.hour}")//closing hours from application.properties
-    private int closingHour;
-
-
-    //constructor to take in repositories
-    public OrderService(OrderRepository orderRepository, OrderItemRepo orderItemRepo, UserRepository userRepository, MenuItemRepository menuItemRepository, CustomerRepository customerRepository, StaffRepository staffRepository) {
+    public OrderService(OrderRepository orderRepository,
+                        MenuItemRepository menuItemRepository,
+                        UserRepository userRepository,
+                        Clock clock,
+                        @Value("${loyalty.buy.count}") int loyaltyBuyCount,
+                        @Value("${station.opening.hour}") int openingHour,
+                        @Value("${station.closing.hour}") int closingHour) {
         this.orderRepository = orderRepository;
-        this.orderItemRepo = orderItemRepo;
-        this.userRepository = userRepository;
         this.menuItemRepository = menuItemRepository;
-        this.customerRepository = customerRepository;
-        this.staffRepository = staffRepository;
+        this.userRepository = userRepository;
+        this.clock = clock;
+        this.loyaltyBuyCount = loyaltyBuyCount;
+        this.openingTime = LocalTime.of(openingHour, 0);
+        this.closingTime = LocalTime.of(closingHour, 0);
     }
 
-    public void userRoleDefinition(String email){
-        User user = userRepository.findByEmail(email).orElseThrow(() -> new RuntimeException("No user found"));
-
-        switch(user.getRole()){
-            case CUSTOMER -> connectCustomer(user);
-            case STAFF -> connectStaff(user);
-            default -> throw new RuntimeException("role not found");
-        }
-    }
-
-    private void connectCustomer(User user){
-        Customer customer = customerRepository.findByEmail(user.getEmail()).orElseThrow(() -> new RuntimeException("Customer not found"));
-    }
-
-    private void connectStaff(User user){
-        Staff staff = staffRepository.findByUsername(user.getName()).orElseThrow(() -> new RuntimeException("Staff not found"));
-    }
-
-
-    /*
-     *The below method helps to place order
-     *We build the order with initial order status new, total price none(zero), and the false(ie. no) for loyalty.
-     *Then the for loop finds the item along with its size and availibility.
-     *Later it adds up the items and gets the total and the order is saved in the MYSQL.
+    /**
+     * Creates a NEW order from the basket. Line {@code i} is {@code quantities[i]} x
+     * {@code menuItemIds[i]} in size {@code sizes[i]}. Prices come from the menu, never from
+     * the request. The whole order is saved in one transaction, so a bad line saves nothing.
+     *
+     * @param customer   the logged-in customer, or null for a guest order
+     * @param guestName  name to call out for a guest order; ignored for a customer
+     * @param pickupTime optional collection time within opening hours, at least
+     *                   {@value #MINIMUM_NOTICE_MINUTES} minutes from now
      */
-
-
-    private void validatePickupTime(LocalTime pickupTime) {
-        LocalTime openingTime = LocalTime.of(openingHour, 0);
-        LocalTime closingTime = LocalTime.of(closingHour, 0);
-        // Orders can only be collected after the shop has enough time to prepare them.
-        LocalTime earliest = LocalTime.now().plusMinutes(15);
-
-        // Keep collection times inside the station coffee hut opening hours.
-        if (pickupTime.isBefore(openingTime) || pickupTime.isAfter(closingTime)) {
-            throw new RuntimeException(
-                "Pickup time must be between " + openingTime + " and " + closingTime);
+    @Transactional
+    public Order placeOrder(User customer, String guestName, List<Long> menuItemIds, List<String> sizes,
+                            List<Integer> quantities, LocalTime pickupTime) {
+        if (customer == null && (guestName == null || guestName.isBlank())) {
+            throw new InvalidOrderRequestException("A guest order needs a guestName");
         }
-        // This stops customers choosing a time that has already passed or is too soon.
-        if (pickupTime.isBefore(earliest)) {
-            throw new RuntimeException(
-                "Pickup time must be at least 15 minutes from now (earliest: " + earliest.withSecond(0).withNano(0) + ")");
+        if (menuItemIds == null || sizes == null || quantities == null || menuItemIds.isEmpty()) {
+            throw new InvalidOrderRequestException("An order needs at least one item");
         }
-    }
-
-    @Transactional//To make sure the entire method succeeds, or nothing is saved to eliminate half success confusing transaction in database
-    public Order placeOrder(User customer, String guestName, List<Long>menuItemIds, List<String>sizes, List<Integer>quantities, LocalTime pickupTime){
+        if (menuItemIds.size() != sizes.size() || sizes.size() != quantities.size()) {
+            throw new InvalidOrderRequestException("menuItemIds, sizes and quantities must have the same length");
+        }
         if (pickupTime != null) {
             validatePickupTime(pickupTime);
         }
 
-        // New orders always start as NEW until staff accept them on the dashboard.
-        Order order = new Order(customer, guestName, OrderStatus.NEW,BigDecimal.ZERO ,false);
+        Order order = new Order(customer, customer == null ? guestName.strip() : null,
+                OrderStatus.NEW, BigDecimal.ZERO, false);
         if (pickupTime != null) {
             order.setPickupTime(pickupTime);
             order.setAdvanceOrder(true);
         }
 
         BigDecimal total = BigDecimal.ZERO;
-
-        for (int i =0; i< menuItemIds.size(); i++){
-            MenuItem menuItem = menuItemRepository.findById(menuItemIds.get(i))
-                    .orElseThrow(()-> new RuntimeException("Item not found"));//throws exception if the item not found through id
-
-            if(!menuItem.getIsAvailable()){
-                throw new RuntimeException(menuItem.getName()+" is not available");
+        for (int i = 0; i < menuItemIds.size(); i++) {
+            Long menuItemId = menuItemIds.get(i);
+            MenuItem menuItem = menuItemRepository.findById(menuItemId)
+                    .orElseThrow(() -> new MenuItemNotFoundException(menuItemId));
+            if (!Boolean.TRUE.equals(menuItem.getIsAvailable())) {
+                throw new MenuItemUnavailableException(menuItem.getName());
+            }
+            MenuItemSizePrice size = findSize(menuItem, sizes.get(i));
+            Integer quantity = quantities.get(i);
+            if (quantity == null || quantity < 1) {
+                throw new InvalidOrderRequestException("Each quantity must be at least 1");
             }
 
-            String size = sizes.get(i);
-            MenuItemSizePrice sizePrice;
-
-            // The frontend sends the selected size for each basket item, and the backend uses it to choose the correct price record.
-            if(size.equalsIgnoreCase("LARGE")){
-                sizePrice = menuItem.getLargePrice();
-            }else{
-                sizePrice = menuItem.getRegularPrice();
-            }
-
-            // If a drink does not have that size configured, reject the order instead of saving a broken item.
-            if (sizePrice == null) {
-                throw new RuntimeException(menuItem.getName() + " does not have size: " + size);
-            }
-            BigDecimal price = sizePrice.getPrice();
-
-
-            OrderItem item = new OrderItem(order, menuItem, size, quantities.get(i), price );
-
-            order.getItems().add(item);
-            total = total.add(price.multiply(BigDecimal.valueOf(quantities.get(i))));
-
+            // The price is copied onto the line, so a later menu price change does not alter this order.
+            order.getItems().add(new OrderItem(order, menuItem, size.getSize(), quantity, size.getPrice()));
+            total = total.add(size.getPrice().multiply(BigDecimal.valueOf(quantity)));
         }
         order.setTotalPrice(total);
         return orderRepository.save(order);
     }
 
-
-    /*
-    This method is for staff to update the order alongwith, validate statustransition and handleloyalty method working
-    as a complimentary to help with changing status and handling loyalty
+    /**
+     * Moves an order to {@code newStatus} if the lifecycle allows it. Asking for the status the
+     * order already has changes nothing, so a double click on the dashboard is harmless.
+     *
+     * @throws OrderNotFoundException      if there is no order with that id
+     * @throws InvalidOrderStatusException if the move is not allowed, for example NEW to READY
      */
-
     @Transactional
-    public Order updateOrderStatus(Long orderId, OrderStatus newStatus){
-        //find the order by id or else throw exception
-        Order order = orderRepository.findById(orderId).orElseThrow(() -> new OrderNotFoundException(orderId));
-        //validatestatustransition method calls if the status change is valid as given in the Enum'orderstatus'
-        validateStatusTransition(order.getStatus(), newStatus);
-        // Only after the transition is checked do we save the new staff-facing status.
-        order.setStatus(newStatus);//updating the status
-        order.setLastStatusChange(LocalDateTime.now());// records the time while the status was changed
-
-        if(newStatus == OrderStatus.COLLECTED){//after the order is collected the addition is recorded towards the loyalty scheme
-            handleLoyalty(order);
+    public Order updateOrderStatus(Long orderId, OrderStatus newStatus) {
+        if (newStatus == null) {
+            throw new InvalidOrderRequestException("A new status is required");
         }
-        return orderRepository.save(order);//saving the order
-    }
+        Order order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new OrderNotFoundException(orderId));
 
-    private void validateStatusTransition(OrderStatus current, OrderStatus next){
-
-        // Status changes follow the real counter workflow, so staff cannot skip steps by mistake.
-        boolean valid = switch (current) {
-            case NEW -> next == OrderStatus.ACCEPTED || next == OrderStatus.CANCELLED;//this means from the status new the order can only be changed to status = accepted/cancelled
-
-            case ACCEPTED -> next == OrderStatus.PREPARING || next == OrderStatus.CANCELLED;
-
-            case PREPARING -> next == OrderStatus.READY || next == OrderStatus.CANCELLED;
-
-            case READY -> next == OrderStatus.COLLECTED || next == OrderStatus.CANCELLED;
-
-            case COLLECTED, CANCELLED -> false;
-        };
-            if(!valid){
-                throw new InvalidOrderStatusException("Cannot change status from " + current + " to " + next);
-            }
-
-    }
-
-    private void handleLoyalty(Order order){
-        User customer = order.getCustomer();
-        if(customer == null) return;// if the customer is null, ie. guest
-//completed order and loyalty count goes up by one
-        customer.setTotalCompletedOrders( customer.getTotalCompletedOrders() + 1);
-        customer.setLoyaltyCount(customer.getLoyaltyCount() + 1);
-//after loyalty count is reached '9' it resets to zero
-        if (customer.getLoyaltyCount() >= loyaltyBuyCount){
-            customer.setLoyaltyCount(0);//
+        OrderStatus current = order.getStatus();
+        if (current == newStatus) {
+            return order;
         }
-        userRepository.save(customer);
+        if (!current.canMoveTo(newStatus)) {
+            throw new InvalidOrderStatusException(current, newStatus);
+        }
+
+        order.setStatus(newStatus);
+        order.setLastStatusChange(LocalDateTime.now(clock));
+        if (newStatus.isFinal()) {
+            // Collected and cancelled orders leave the live dashboard for the archive.
+            order.setArchived(true);
+        }
+        if (newStatus == OrderStatus.COLLECTED) {
+            awardLoyaltyStamp(order);
+        }
+        return orderRepository.save(order);
     }
 
-    public List<Order> getOrderForCustomer(User customer){//returns the order history of a customer through this method
-        // The controller passes the logged-in customer, and the repository filters orders by that customer record.
+    public List<Order> getOrdersForCustomer(User customer) {
         return orderRepository.findByCustomer(customer);
     }
 
-    public List<Order> getActiveOrderForStaff(){//staff can see order status matching new, accepted, preparing as these are the live orders
-        return orderRepository.findByStatusIn(List.of(OrderStatus.NEW, OrderStatus.ACCEPTED, OrderStatus.PREPARING, OrderStatus.READY));
+    /** Orders staff still have to deal with: NEW, ACCEPTED, PREPARING and READY. */
+    public List<Order> getActiveOrders() {
+        return orderRepository.findByStatusIn(OrderStatus.ACTIVE);
     }
 
-
-    public Order getOrderById(Long orderId){//can fetch a specific order through its id. and if no order is found it throws exception
+    public Order getOrderById(Long orderId) {
         return orderRepository.findById(orderId).orElseThrow(() -> new OrderNotFoundException(orderId));
+    }
+
+    private void validatePickupTime(LocalTime pickupTime) {
+        if (pickupTime.isBefore(openingTime) || pickupTime.isAfter(closingTime)) {
+            throw new InvalidOrderRequestException(
+                    "Pickup time must be between " + openingTime + " and " + closingTime);
+        }
+        LocalTime now = LocalTime.now(clock).withSecond(0).withNano(0);
+        LocalTime earliest = now.plusMinutes(MINIMUM_NOTICE_MINUTES);
+        // LocalTime wraps at midnight: 23:50 plus 15 minutes is 00:05, which would make every
+        // time later today look acceptable. Late at night no pickup is possible today.
+        if (earliest.isBefore(now)) {
+            throw new InvalidOrderRequestException("No pickup times are left today");
+        }
+        if (pickupTime.isBefore(earliest)) {
+            throw new InvalidOrderRequestException("Pickup time must be at least " + MINIMUM_NOTICE_MINUTES
+                    + " minutes from now (earliest: " + earliest + ")");
+        }
+    }
+
+    /** The menu item's price for the requested size, matched ignoring case. */
+    private static MenuItemSizePrice findSize(MenuItem menuItem, String requestedSize) {
+        return menuItem.getSizePrices().stream()
+                .filter(size -> size.getSize().equalsIgnoreCase(requestedSize == null ? "" : requestedSize.strip()))
+                .findFirst()
+                .orElseThrow(() -> new InvalidOrderRequestException(menuItem.getName() + " is not sold in size '"
+                        + requestedSize + "'. Sizes: " + menuItem.getSizePrices().stream()
+                        .map(MenuItemSizePrice::getSize).toList()));
+    }
+
+    /** One stamp per collected order; every {@code loyaltyBuyCount}-th stamp completes a card and the count restarts. */
+    private void awardLoyaltyStamp(Order order) {
+        User customer = order.getCustomer();
+        if (customer == null) {
+            return; // guests do not collect stamps
+        }
+        customer.setTotalCompletedOrders(customer.getTotalCompletedOrders() + 1);
+        int stamps = customer.getLoyaltyCount() + 1;
+        customer.setLoyaltyCount(stamps >= loyaltyBuyCount ? 0 : stamps);
+        userRepository.save(customer);
     }
 }

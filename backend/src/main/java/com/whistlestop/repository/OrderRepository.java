@@ -3,20 +3,23 @@ package com.whistlestop.repository;
 import com.whistlestop.entity.Order;
 import com.whistlestop.entity.OrderStatus;
 import com.whistlestop.entity.User;
-//import org.hibernate.mapping.List;
 import org.springframework.data.jpa.repository.JpaRepository;
+
 import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 
+/** Spring Data writes the SQL for each method from its name. */
 public interface OrderRepository extends JpaRepository<Order, Long> {
-    // Spring Data builds the SQL from these method names, so services can ask for orders by customer or status.
+
     List<Order> findByCustomer(User customer);
-    List<Order> findByStatus(OrderStatus status);
-    List<Order> findByStatusIn(List<OrderStatus> statuses);
-    List<Order> findByStatusAndLastStatusChangeBefore(OrderStatus status, LocalDateTime cutoffTime);
-    // Used by auto-cancel to find live orders that have not changed for too long.
-    List<Order> findByStatusInAndLastStatusChangeBefore(List<OrderStatus> statuses, LocalDateTime cutoffTime);
-    List<Order> findByStatusInOrderByOrderTimeDesc(List<OrderStatus> statuses);
-    List<Order> findByArchivedFalseOrderByOrderTimeDesc();
+
+    List<Order> findByStatusIn(Collection<OrderStatus> statuses);
+
+    List<Order> findByStatusInOrderByOrderTimeDesc(Collection<OrderStatus> statuses);
+
+    /** Used by the auto-cancel job to find orders whose status has not changed since the cutoff. */
+    List<Order> findByStatusInAndLastStatusChangeBefore(Collection<OrderStatus> statuses, LocalDateTime cutoff);
+
     List<Order> findByArchivedTrueOrderByOrderTimeDesc();
 }

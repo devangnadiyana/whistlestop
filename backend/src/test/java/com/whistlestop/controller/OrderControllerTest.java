@@ -2,35 +2,53 @@ package com.whistlestop.controller;
 
 import com.whistlestop.config.JWTAuthenticationFilter;
 import com.whistlestop.config.SecurityConfiguration;
-import com.whistlestop.dto.PlaceOrderRequest;
-import com.whistlestop.dto.UpdateStatusRequest;
-import com.whistlestop.entity.*;
-import com.whistlestop.repository.UserRepository;
+import com.whistlestop.entity.Order;
+import com.whistlestop.entity.OrderStatus;
+import com.whistlestop.entity.Role;
+import com.whistlestop.entity.User;
+import com.whistlestop.exception.InvalidOrderRequestException;
+import com.whistlestop.exception.InvalidOrderStatusException;
+import com.whistlestop.exception.MenuItemNotFoundException;
+import com.whistlestop.exception.MenuItemUnavailableException;
+import com.whistlestop.exception.OrderNotFoundException;
 import com.whistlestop.service.OrderService;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.springframework.boot.security.autoconfigure.SecurityAutoConfiguration;
 import org.springframework.boot.security.autoconfigure.web.servlet.ServletWebSecurityAutoConfiguration;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.ComponentScan;
 import org.springframework.context.annotation.FilterType;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 
 import java.math.BigDecimal;
+import java.time.LocalTime;
 import java.util.List;
-import java.util.Optional;
 
-import static org.hamcrest.Matchers.*;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+/** The HTTP layer of the order API: request validation, status codes and JSON error bodies. */
 @WebMvcTest(
         controllers = OrderController.class,
         excludeAutoConfiguration = {SecurityAutoConfiguration.class, ServletWebSecurityAutoConfiguration.class},
@@ -41,195 +59,238 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 )
 class OrderControllerTest {
 
+    private static final String GUEST_ORDER = """
+            {"guestName": "Alice", "menuItemIds": [1], "sizes": ["Regular"], "quantities": [2]}
+            """;
+
     @Autowired MockMvc mockMvc;
-    private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
-
     @MockitoBean OrderService orderService;
-    @MockitoBean UserRepository userRepository;
 
-    // ── helpers ───────────────────────────────────────────────────────────────
+    @AfterEach
+    void logOut() {
+        SecurityContextHolder.clearContext();
+    }
 
-    private Order sampleOrder(OrderStatus status) {
-        Order order = new Order(null, "Guest", status, new BigDecimal("7.00"), false);
-        order.setId(1L);
+    private static Order order(long id, OrderStatus status) {
+        Order order = new Order(null, "Alice", status, new BigDecimal("5.00"), false);
+        order.setId(id);
         return order;
     }
 
-    private User sampleUser() {
-        return User.builder()
-                .email("alice@test.com")
-                .name("Alice")
-                .role(Role.CUSTOMER)
-                .build();
+    private static User logInAsCustomer() {
+        User alice = User.builder().email("alice@test.com").name("Alice").role(Role.CUSTOMER).build();
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(alice, null, alice.getAuthorities()));
+        return alice;
     }
 
-    // ── POST /api/orders/order ────────────────────────────────────────────────
+    private ResultActions postOrder(String json) throws Exception {
+        return mockMvc.perform(post("/api/orders/order").contentType(MediaType.APPLICATION_JSON).content(json));
+    }
+
+    private ResultActions putStatus(long orderId, String json) throws Exception {
+        return mockMvc.perform(put("/api/orders/" + orderId + "/status")
+                .contentType(MediaType.APPLICATION_JSON).content(json));
+    }
+
+    // ── POST /api/orders/order ───────────────────────────────────────────────
 
     @Test
-    void placeOrder_guestOrder_returns200() throws Exception {
-        PlaceOrderRequest req = new PlaceOrderRequest();
-        req.setGuestName("Alice");
-        req.setMenuItemIds(List.of(1L));
-        req.setSizes(List.of("regular"));
-        req.setQuantities(List.of(2));
+    void guestOrderIsCreatedWithItsLocation() throws Exception {
+        when(orderService.placeOrder(isNull(), eq("Alice"), eq(List.of(1L)), eq(List.of("Regular")), eq(List.of(2)), isNull()))
+                .thenReturn(order(5, OrderStatus.NEW));
 
-        when(orderService.placeOrder(eq(null), eq("Alice"), any(), any(), any(), any()))
-                .thenReturn(sampleOrder(OrderStatus.NEW));
-
-        mockMvc.perform(post("/api/orders/order")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(req)))
-                .andExpect(status().isOk())
+        postOrder(GUEST_ORDER)
+                .andExpect(status().isCreated())
+                .andExpect(header().string("Location", "/api/orders/5"))
+                .andExpect(jsonPath("$.id", is(5)))
                 .andExpect(jsonPath("$.status", is("NEW")));
     }
 
     @Test
-    void placeOrder_customerOrder_returns200() throws Exception {
-        User user = sampleUser();
-        PlaceOrderRequest req = new PlaceOrderRequest();
-        req.setCustomerId(1L);
-        req.setMenuItemIds(List.of(1L));
-        req.setSizes(List.of("regular"));
-        req.setQuantities(List.of(1));
+    void loggedInCustomerIsTakenFromTheTokenNotTheBody() throws Exception {
+        User alice = logInAsCustomer();
+        when(orderService.placeOrder(same(alice), any(), any(), any(), any(), any())).thenReturn(order(6, OrderStatus.NEW));
 
-        when(userRepository.findById(1L)).thenReturn(Optional.of(user));
-        when(orderService.placeOrder(eq(user), any(), any(), any(), any(), any()))
-                .thenReturn(sampleOrder(OrderStatus.NEW));
+        postOrder("""
+                {"customerId": 999, "menuItemIds": [1], "sizes": ["Large"], "quantities": [1]}
+                """)
+                .andExpect(status().isCreated());
 
-        mockMvc.perform(post("/api/orders/order")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(req)))
-                .andExpect(status().isOk());
+        verify(orderService).placeOrder(same(alice), isNull(), eq(List.of(1L)), eq(List.of("Large")), eq(List.of(1)), isNull());
     }
 
     @Test
-    void placeOrder_customerNotFound_throwsRuntimeException() throws Exception {
-        PlaceOrderRequest req = new PlaceOrderRequest();
-        req.setCustomerId(99L);
-        req.setMenuItemIds(List.of(1L));
-        req.setSizes(List.of("regular"));
-        req.setQuantities(List.of(1));
+    void pickupTimeIsReadAsATimeOfDay() throws Exception {
+        when(orderService.placeOrder(any(), any(), any(), any(), any(), eq(LocalTime.of(14, 30))))
+                .thenReturn(order(7, OrderStatus.NEW));
 
-        when(userRepository.findById(99L)).thenReturn(Optional.empty());
-
-        assertThatThrownBy(() ->
-                mockMvc.perform(post("/api/orders/order")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(req))))
-                .hasMessageContaining("User not found");
+        postOrder("""
+                {"guestName": "Alice", "menuItemIds": [1], "sizes": ["Regular"], "quantities": [1], "pickupTime": "14:30"}
+                """)
+                .andExpect(status().isCreated());
     }
 
     @Test
-    void placeOrder_itemNotAvailable_throwsRuntimeException() throws Exception {
-        PlaceOrderRequest req = new PlaceOrderRequest();
-        req.setMenuItemIds(List.of(1L));
-        req.setSizes(List.of("regular"));
-        req.setQuantities(List.of(1));
+    void listsOfDifferentLengthsAreRejectedBeforeReachingTheService() throws Exception {
+        postOrder("""
+                {"guestName": "Alice", "menuItemIds": [1, 2], "sizes": ["Regular"], "quantities": [1, 1]}
+                """)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message", containsString("same length")));
 
+        verifyNoInteractions(orderService);
+    }
+
+    @Test
+    void emptyBasketIsRejected() throws Exception {
+        postOrder("""
+                {"guestName": "Alice", "menuItemIds": [], "sizes": [], "quantities": []}
+                """)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message", containsString("menuItemIds")));
+
+        verifyNoInteractions(orderService);
+    }
+
+    @Test
+    void quantityOfZeroIsRejected() throws Exception {
+        postOrder("""
+                {"guestName": "Alice", "menuItemIds": [1], "sizes": ["Regular"], "quantities": [0]}
+                """)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message", containsString("quantities")));
+
+        verifyNoInteractions(orderService);
+    }
+
+    @Test
+    void malformedJsonIsRejected() throws Exception {
+        postOrder("{\"menuItemIds\": [1,")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status", is(400)));
+    }
+
+    @Test
+    void unknownMenuItemIs404() throws Exception {
         when(orderService.placeOrder(any(), any(), any(), any(), any(), any()))
-                .thenThrow(new RuntimeException("OldCoffee is not available"));
+                .thenThrow(new MenuItemNotFoundException(1L));
 
-        assertThatThrownBy(() ->
-                mockMvc.perform(post("/api/orders/order")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(req))))
-                .hasMessageContaining("OldCoffee is not available");
+        postOrder(GUEST_ORDER)
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message", containsString("1")));
     }
 
-    // ── GET /api/orders/customer/{customerId} ─────────────────────────────────
+    @Test
+    void unavailableDrinkIs409() throws Exception {
+        when(orderService.placeOrder(any(), any(), any(), any(), any(), any()))
+                .thenThrow(new MenuItemUnavailableException("Latte"));
+
+        postOrder(GUEST_ORDER)
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message", is("Latte is not available right now")));
+    }
 
     @Test
-    void getCustomerOrders_returns200WithList() throws Exception {
-        User user = sampleUser();
-        List<Order> orders = List.of(sampleOrder(OrderStatus.NEW), sampleOrder(OrderStatus.COLLECTED));
-        when(userRepository.findById(1L)).thenReturn(Optional.of(user));
-        when(orderService.getOrderForCustomer(user)).thenReturn(orders);
+    void ruleBrokenInTheServiceIs400WithItsMessage() throws Exception {
+        when(orderService.placeOrder(any(), any(), any(), any(), any(), any()))
+                .thenThrow(new InvalidOrderRequestException("Pickup time must be between 05:00 and 23:00"));
 
-        mockMvc.perform(get("/api/orders/customer/1"))
+        postOrder(GUEST_ORDER)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message", is("Pickup time must be between 05:00 and 23:00")));
+    }
+
+    // ── GET /api/orders/mine ─────────────────────────────────────────────────
+
+    @Test
+    void orderHistoryNeedsALogin() throws Exception {
+        mockMvc.perform(get("/api/orders/mine")).andExpect(status().isUnauthorized());
+
+        verifyNoInteractions(orderService);
+    }
+
+    @Test
+    void loggedInCustomerSeesTheirOrders() throws Exception {
+        User alice = logInAsCustomer();
+        when(orderService.getOrdersForCustomer(alice))
+                .thenReturn(List.of(order(1, OrderStatus.COLLECTED), order(2, OrderStatus.NEW)));
+
+        mockMvc.perform(get("/api/orders/mine"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(2)));
     }
 
-    @Test
-    void getCustomerOrders_customerNotFound_throwsRuntimeException() {
-        when(userRepository.findById(99L)).thenReturn(Optional.empty());
-
-        assertThatThrownBy(() ->
-                mockMvc.perform(get("/api/orders/customer/99")))
-                .hasMessageContaining("User not found");
-    }
-
-    // ── GET /api/orders/staff/active ──────────────────────────────────────────
+    // ── GET /api/orders/staff/active and /api/orders/{id} ────────────────────
 
     @Test
-    void getActiveOrders_returns200WithList() throws Exception {
-        when(orderService.getActiveOrderForStaff())
-                .thenReturn(List.of(sampleOrder(OrderStatus.NEW), sampleOrder(OrderStatus.PREPARING)));
+    void activeOrdersAreListed() throws Exception {
+        when(orderService.getActiveOrders()).thenReturn(List.of(order(1, OrderStatus.NEW), order(2, OrderStatus.READY)));
 
         mockMvc.perform(get("/api/orders/staff/active"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$", hasSize(2)));
+                .andExpect(jsonPath("$", hasSize(2)))
+                .andExpect(jsonPath("$[1].status", is("READY")));
     }
 
     @Test
-    void getActiveOrders_emptyList_returns200() throws Exception {
-        when(orderService.getActiveOrderForStaff()).thenReturn(List.of());
-
-        mockMvc.perform(get("/api/orders/staff/active"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$", hasSize(0)));
-    }
-
-    // ── GET /api/orders/{orderId} ─────────────────────────────────────────────
-
-    @Test
-    void getOrderById_found_returns200() throws Exception {
-        when(orderService.getOrderById(1L)).thenReturn(sampleOrder(OrderStatus.NEW));
+    void orderIsReturnedById() throws Exception {
+        when(orderService.getOrderById(1L)).thenReturn(order(1, OrderStatus.PREPARING));
 
         mockMvc.perform(get("/api/orders/1"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.id", is(1)))
-                .andExpect(jsonPath("$.status", is("NEW")));
+                .andExpect(jsonPath("$.status", is("PREPARING")));
     }
 
     @Test
-    void getOrderById_notFound_throwsRuntimeException() {
-        when(orderService.getOrderById(99L)).thenThrow(new RuntimeException("Order not found"));
+    void unknownOrderIs404WithAJsonBody() throws Exception {
+        when(orderService.getOrderById(99L)).thenThrow(new OrderNotFoundException(99L));
 
-        assertThatThrownBy(() ->
-                mockMvc.perform(get("/api/orders/99")))
-                .hasMessageContaining("Order not found");
+        mockMvc.perform(get("/api/orders/99"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status", is(404)))
+                .andExpect(jsonPath("$.message", is("No order found with id: 99")));
     }
 
-    // ── PUT /api/orders/{orderId}/status ──────────────────────────────────────
+    // ── PUT /api/orders/{id}/status ──────────────────────────────────────────
 
     @Test
-    void updateOrderStatus_returns200WithUpdatedOrder() throws Exception {
-        Order updated = sampleOrder(OrderStatus.ACCEPTED);
-        when(orderService.updateOrderStatus(1L, OrderStatus.ACCEPTED)).thenReturn(updated);
+    void allowedStatusChangeReturnsTheUpdatedOrder() throws Exception {
+        when(orderService.updateOrderStatus(1L, OrderStatus.ACCEPTED)).thenReturn(order(1, OrderStatus.ACCEPTED));
 
-        UpdateStatusRequest req = new UpdateStatusRequest();
-        req.setNewStatus(OrderStatus.ACCEPTED);
-
-        mockMvc.perform(put("/api/orders/1/status")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(req)))
+        putStatus(1, "{\"newStatus\": \"ACCEPTED\"}")
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status", is("ACCEPTED")));
     }
 
     @Test
-    void updateOrderStatus_invalidTransition_throwsRuntimeException() throws Exception {
-        when(orderService.updateOrderStatus(eq(1L), eq(OrderStatus.COLLECTED)))
-                .thenThrow(new RuntimeException("Cannot change status from NEW to COLLECTED"));
+    void statusChangeTheLifecycleForbidsIs409() throws Exception {
+        when(orderService.updateOrderStatus(1L, OrderStatus.COLLECTED))
+                .thenThrow(new InvalidOrderStatusException(OrderStatus.NEW, OrderStatus.COLLECTED));
 
-        UpdateStatusRequest req = new UpdateStatusRequest();
-        req.setNewStatus(OrderStatus.COLLECTED);
+        putStatus(1, "{\"newStatus\": \"COLLECTED\"}")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message", containsString("Cannot change status from NEW to COLLECTED")));
+    }
 
-        assertThatThrownBy(() ->
-                mockMvc.perform(put("/api/orders/1/status")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(req))))
-                .hasMessageContaining("Cannot change status");
+    @Test
+    void missingStatusIs400() throws Exception {
+        putStatus(1, "{}").andExpect(status().isBadRequest());
+
+        verifyNoInteractions(orderService);
+    }
+
+    @Test
+    void statusThatDoesNotExistIs400() throws Exception {
+        putStatus(1, "{\"newStatus\": \"BREWING\"}").andExpect(status().isBadRequest());
+
+        verifyNoInteractions(orderService);
+    }
+
+    @Test
+    void statusChangeForAnUnknownOrderIs404() throws Exception {
+        when(orderService.updateOrderStatus(99L, OrderStatus.ACCEPTED)).thenThrow(new OrderNotFoundException(99L));
+
+        putStatus(99, "{\"newStatus\": \"ACCEPTED\"}").andExpect(status().isNotFound());
     }
 }

@@ -4,6 +4,8 @@ import com.whistlestop.config.JWTAuthenticationFilter;
 import com.whistlestop.config.SecurityConfiguration;
 import com.whistlestop.entity.Order;
 import com.whistlestop.entity.OrderStatus;
+import com.whistlestop.exception.InvalidOrderStatusException;
+import com.whistlestop.exception.OrderNotFoundException;
 import com.whistlestop.service.StaffService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -19,7 +21,6 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.*;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -120,25 +121,25 @@ class StaffControllerTest {
     }
 
     @Test
-    void updateOrderStatus_invalidTransition_throwsRuntimeException() {
+    void updateOrderStatus_invalidTransition_returns409() throws Exception {
         when(staffService.updateOrderStatus(1L, OrderStatus.COLLECTED))
-                .thenThrow(new RuntimeException("Invalid status transition: NEW -> COLLECTED"));
+                .thenThrow(new InvalidOrderStatusException(OrderStatus.NEW, OrderStatus.COLLECTED));
 
-        assertThatThrownBy(() ->
-                mockMvc.perform(patch("/api/staff/orders/1/status")
-                        .param("status", "COLLECTED")))
-                .hasMessageContaining("Invalid status transition");
+        mockMvc.perform(patch("/api/staff/orders/1/status")
+                        .param("status", "COLLECTED"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message", containsString("Cannot change status from NEW to COLLECTED")));
     }
 
     @Test
-    void updateOrderStatus_orderNotFound_throwsRuntimeException() {
+    void updateOrderStatus_orderNotFound_returns404() throws Exception {
         when(staffService.updateOrderStatus(99L, OrderStatus.ACCEPTED))
-                .thenThrow(new RuntimeException("Order not found with id: 99"));
+                .thenThrow(new OrderNotFoundException(99L));
 
-        assertThatThrownBy(() ->
-                mockMvc.perform(patch("/api/staff/orders/99/status")
-                        .param("status", "ACCEPTED")))
-                .hasMessageContaining("Order not found");
+        mockMvc.perform(patch("/api/staff/orders/99/status")
+                        .param("status", "ACCEPTED"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message", is("No order found with id: 99")));
     }
 
     @Test

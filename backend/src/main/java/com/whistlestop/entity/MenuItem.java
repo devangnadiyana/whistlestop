@@ -1,19 +1,9 @@
 package com.whistlestop.entity;
-/*
-I have added a seperate columns for the small and large price. Please add it in the constructor and connect it with the array is required, although I think its not required now:))
-I'll implement the fields in the service layer with the if-else condition
 
-###important#### IsAvailable field requires a method. 
-Something like in the morning a staff can add the available quntity once, and then as
-customers keep buying the drink the number gets subtracted (total minus buyed quantity)
-
-###important### rating field also reuires a method
-we need to add a method where customers can give a rating and the system can show an average of all
-the ratings got
-*/
 import java.math.BigDecimal;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
@@ -27,6 +17,9 @@ import java.util.ArrayList;
 
 @Entity
 @Table(name = "menu_items")
+// An order line loads its menu item lazily, through a Hibernate proxy. These two proxy
+// fields are not part of the menu item and must not be written into the JSON.
+@JsonIgnoreProperties({"hibernateLazyInitializer", "handler"})
 public class MenuItem {
 
     @Id

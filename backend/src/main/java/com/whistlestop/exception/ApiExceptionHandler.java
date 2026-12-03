@@ -3,6 +3,7 @@ package com.whistlestop.exception;
 import java.util.stream.Collectors;
 
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -93,7 +94,25 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(InvalidOrderStatusException.class)
     public ResponseEntity<ApiErrorResponse> handleInvalidOrderStatus(InvalidOrderStatusException ex) {
+        // 409: the request is well formed but conflicts with the order's current status.
+        return ResponseEntity.status(409).body(new ApiErrorResponse(409, "Conflict", ex.getMessage()));
+    }
+
+    @ExceptionHandler(MenuItemUnavailableException.class)
+    public ResponseEntity<ApiErrorResponse> handleMenuItemUnavailable(MenuItemUnavailableException ex) {
+        return ResponseEntity.status(409).body(new ApiErrorResponse(409, "Conflict", ex.getMessage()));
+    }
+
+    @ExceptionHandler(InvalidOrderRequestException.class)
+    public ResponseEntity<ApiErrorResponse> handleInvalidOrderRequest(InvalidOrderRequestException ex) {
         return ResponseEntity.badRequest().body(new ApiErrorResponse(400, "Bad Request", ex.getMessage()));
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiErrorResponse> handleUnreadableBody(HttpMessageNotReadableException ex) {
+        // Malformed JSON, or a value of the wrong type such as an unknown status or a time like "25:00".
+        return ResponseEntity.badRequest().body(new ApiErrorResponse(400, "Bad Request",
+                "The request body could not be read. Check the JSON and the value types."));
     }
 
     @ExceptionHandler(NoFieldsProvidedException.class)

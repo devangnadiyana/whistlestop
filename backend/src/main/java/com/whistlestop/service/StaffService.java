@@ -2,91 +2,76 @@ package com.whistlestop.service;
 
 import com.whistlestop.entity.Order;
 import com.whistlestop.entity.OrderStatus;
+import com.whistlestop.exception.InvalidOrderStatusException;
+import com.whistlestop.exception.OrderNotFoundException;
 import com.whistlestop.repository.OrderRepository;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Map;
 
+/** The staff dashboard's view of orders, and the job that cancels orders nobody has dealt with. */
 @Service
 public class StaffService {
 
-    @Autowired
-    private OrderRepository orderRepository;
+    private static final Logger log = LoggerFactory.getLogger(StaffService.class);
 
-    // Shared staff workflow for the dashboard buttons: each status can only move to the next valid stage.
-    private static final Map<OrderStatus, List<OrderStatus>> ALLOWED_TRANSITIONS = Map.of(
-            OrderStatus.NEW, List.of(OrderStatus.ACCEPTED, OrderStatus.CANCELLED),
-            OrderStatus.ACCEPTED, List.of(OrderStatus.PREPARING, OrderStatus.CANCELLED),
-            OrderStatus.PREPARING, List.of(OrderStatus.READY, OrderStatus.CANCELLED),
-            OrderStatus.READY, List.of(OrderStatus.COLLECTED, OrderStatus.CANCELLED),
-            OrderStatus.COLLECTED, List.of(),
-            OrderStatus.CANCELLED, List.of()
-    );
+    private final OrderRepository orderRepository;
+    private final OrderService orderService;
+    private final Clock clock;
+    private final long autoCancelMinutes;
 
-    public List<Order> getActiveOrders() {
-        // Only live orders are shown on the main staff dashboard, newest first.
-        return orderRepository.findByStatusInOrderByOrderTimeDesc(
-                List.of(OrderStatus.NEW, OrderStatus.ACCEPTED, OrderStatus.PREPARING, OrderStatus.READY)
-        );
+    public StaffService(OrderRepository orderRepository,
+                        OrderService orderService,
+                        Clock clock,
+                        @Value("${order.autocancel.minutes}") long autoCancelMinutes) {
+        this.orderRepository = orderRepository;
+        this.orderService = orderService;
+        this.clock = clock;
+        this.autoCancelMinutes = autoCancelMinutes;
     }
 
+    /** Live orders for the main dashboard, newest first. */
+    public List<Order> getActiveOrders() {
+        return orderRepository.findByStatusInOrderByOrderTimeDesc(OrderStatus.ACTIVE);
+    }
+
+    /** Collected and cancelled orders, newest first. */
     public List<Order> getArchivedOrders() {
         return orderRepository.findByArchivedTrueOrderByOrderTimeDesc();
     }
 
+    /**
+     * Changes an order's status from a dashboard button. This goes through the same method as
+     * the order API, so the lifecycle rules, archiving and loyalty stamps are the same.
+     */
     public Order updateOrderStatus(Long orderId, OrderStatus newStatus) {
-        Order order = orderRepository.findById(orderId)
-                .orElseThrow(() -> new RuntimeException("Order not found with id: " + orderId));
-
-        OrderStatus currentStatus = order.getStatus();
-
-        // Archived orders are finished, so staff should not be able to move them back into the live queue.
-        if (order.isArchived()) {
-            throw new RuntimeException("Archived orders cannot be updated");
-        }
-
-        if (currentStatus == newStatus) {
-            return order;
-        }
-
-        List<OrderStatus> allowedNextStatuses = ALLOWED_TRANSITIONS.get(currentStatus);
-        // Validate the requested dashboard action before writing the new status to MySQL.
-        if (allowedNextStatuses == null || !allowedNextStatuses.contains(newStatus)) {
-            throw new RuntimeException(
-                    "Invalid status transition: " + currentStatus + " -> " + newStatus
-            );
-        }
-
-        order.setStatus(newStatus);
-        order.setLastStatusChange(LocalDateTime.now());
-
-        // Collected and cancelled orders leave the active dashboard and move into the archive view.
-        if (newStatus == OrderStatus.COLLECTED || newStatus == OrderStatus.CANCELLED) {
-            order.setArchived(true);
-        }
-
-        return orderRepository.save(order);
+        return orderService.updateOrderStatus(orderId, newStatus);
     }
 
-    @Scheduled(fixedRate = 60000)
+    /**
+     * Every minute, cancels orders that have sat in NEW or ACCEPTED for longer than
+     * {@code order.autocancel.minutes}, so the queue does not fill up with abandoned orders.
+     */
+    @Scheduled(fixedRate = 60_000)
     public void autoCancel() {
-        // Check for orders that stayed unattended for too long, so the queue does not keep stale orders.
-        LocalDateTime cutoff = LocalDateTime.now().minusMinutes(15);
-
+        LocalDateTime cutoff = LocalDateTime.now(clock).minusMinutes(autoCancelMinutes);
         List<Order> overdueOrders = orderRepository.findByStatusInAndLastStatusChangeBefore(
-                List.of(OrderStatus.NEW, OrderStatus.ACCEPTED),
-                cutoff
-        );
+                List.of(OrderStatus.NEW, OrderStatus.ACCEPTED), cutoff);
 
         for (Order order : overdueOrders) {
-            order.setStatus(OrderStatus.CANCELLED);
-            order.setArchived(true);
+            try {
+                orderService.updateOrderStatus(order.getId(), OrderStatus.CANCELLED);
+                log.info("Auto-cancelled order {} after {} minutes without progress", order.getId(), autoCancelMinutes);
+            } catch (InvalidOrderStatusException | OrderNotFoundException e) {
+                // Staff changed or removed the order after it was selected; nothing to cancel.
+                log.debug("Skipped auto-cancel for order {}: {}", order.getId(), e.getMessage());
+            }
         }
-
-        orderRepository.saveAll(overdueOrders);
     }
 }

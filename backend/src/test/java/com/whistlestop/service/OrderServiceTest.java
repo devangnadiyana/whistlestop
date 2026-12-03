@@ -1,436 +1,455 @@
 package com.whistlestop.service;
 
-import com.whistlestop.entity.*;
-import com.whistlestop.repository.*;
+import com.whistlestop.entity.MenuItem;
+import com.whistlestop.entity.MenuItemSizePrice;
+import com.whistlestop.entity.Order;
+import com.whistlestop.entity.OrderItem;
+import com.whistlestop.entity.OrderStatus;
+import com.whistlestop.entity.Role;
+import com.whistlestop.entity.User;
+import com.whistlestop.exception.InvalidOrderRequestException;
+import com.whistlestop.exception.InvalidOrderStatusException;
+import com.whistlestop.exception.MenuItemNotFoundException;
+import com.whistlestop.exception.MenuItemUnavailableException;
+import com.whistlestop.exception.OrderNotFoundException;
+import com.whistlestop.repository.MenuItemRepository;
+import com.whistlestop.repository.OrderRepository;
+import com.whistlestop.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mock;
-import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
 
-import static org.assertj.core.api.Assertions.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class OrderServiceTest {
 
-    @Mock OrderRepository orderRepository;
-    @Mock OrderItemRepo orderItemRepo;
-    @Mock UserRepository userRepository;
-    @Mock MenuItemRepository menuItemRepository;
-    @Mock CustomerRepository customerRepository;
-    @Mock StaffRepository staffRepository;
+    private static final ZoneId UK = ZoneId.of("Europe/London");
+    private static final LocalDate TODAY = LocalDate.of(2026, 5, 1);
+    private static final int LOYALTY_BUY_COUNT = 9;
 
-    @InjectMocks OrderService orderService;
+    @Mock OrderRepository orderRepository;
+    @Mock MenuItemRepository menuItemRepository;
+    @Mock UserRepository userRepository;
+
+    private OrderService orderService;
 
     @BeforeEach
     void setUp() {
-        ReflectionTestUtils.setField(orderService, "loyaltyBuyCount", 9);
-        ReflectionTestUtils.setField(orderService, "openingHour", 5);
-        ReflectionTestUtils.setField(orderService, "closingHour", 23);
+        orderService = serviceAt(LocalTime.of(10, 0));
     }
 
-    // ── helpers ──────────────────────────────────────────────────────────────
+    /** An OrderService whose clock reads {@code timeOfDay} today. Opening hours are 05:00 to 23:00. */
+    private OrderService serviceAt(LocalTime timeOfDay) {
+        Clock clock = Clock.fixed(TODAY.atTime(timeOfDay).atZone(UK).toInstant(), UK);
+        return new OrderService(orderRepository, menuItemRepository, userRepository, clock, LOYALTY_BUY_COUNT, 5, 23);
+    }
 
-    private MenuItem menuItemWithRegularPrice(String name, BigDecimal price) {
-        MenuItem item = new MenuItem(name, "desc", "url", BigDecimal.ONE, true, "drinks", 10);
-        MenuItemSizePrice sp = new MenuItemSizePrice(item, "regular", price);
-        item.getSizePrices().add(sp);
+    private static MenuItem drink(String name, boolean available) {
+        MenuItem item = new MenuItem(name, "desc", "url", BigDecimal.ONE, available, "Coffee", 10);
+        item.getSizePrices().add(new MenuItemSizePrice(item, "Regular", new BigDecimal("2.50")));
+        item.getSizePrices().add(new MenuItemSizePrice(item, "Large", new BigDecimal("3.00")));
         return item;
     }
 
-    private MenuItem menuItemWithLargePrice(String name, BigDecimal price) {
-        MenuItem item = new MenuItem(name, "desc", "url", BigDecimal.ONE, true, "drinks", 10);
-        MenuItemSizePrice sp = new MenuItemSizePrice(item, "large", price);
-        item.getSizePrices().add(sp);
-        return item;
+    private void onMenu(long id, MenuItem item) {
+        when(menuItemRepository.findById(id)).thenReturn(Optional.of(item));
     }
 
-    private Order orderWithStatus(OrderStatus status) {
-        Order order = new Order(null, "Guest", status, BigDecimal.TEN, false);
-        order.setLastStatusChange(LocalDateTime.now());
-        return order;
+    private void saveReturnsTheOrder() {
+        when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> invocation.getArgument(0));
     }
 
-    private Order orderWithCustomerAndStatus(User customer, OrderStatus status) {
-        Order order = new Order(customer, null, status, BigDecimal.TEN, false);
-        order.setLastStatusChange(LocalDateTime.now());
-        return order;
-    }
-
-    // ── placeOrder ───────────────────────────────────────────────────────────
-
-    @Test
-    void placeOrder_guestOrder_calculatesTotal() {
-        MenuItem item = menuItemWithRegularPrice("Latte", new BigDecimal("3.50"));
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        Order result = orderService.placeOrder(null, "Alice", List.of(1L), List.of("regular"), List.of(2), null);
-
-        assertThat(result.getTotalPrice()).isEqualByComparingTo("7.00");
-        assertThat(result.getCustomer()).isNull();
-        assertThat(result.getGuestName()).isEqualTo("Alice");
-    }
-
-    @Test
-    void placeOrder_withCustomer_assignsCustomer() {
+    private static User customer(int loyaltyCount) {
         User user = User.builder().email("alice@test.com").name("Alice").role(Role.CUSTOMER).build();
-        MenuItem item = menuItemWithRegularPrice("Espresso", new BigDecimal("2.00"));
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        Order result = orderService.placeOrder(user, null, List.of(1L), List.of("regular"), List.of(1), null);
-
-        assertThat(result.getCustomer()).isEqualTo(user);
+        user.setLoyaltyCount(loyaltyCount);
+        return user;
     }
 
-    @Test
-    void placeOrder_largeSize_usesLargePrice() {
-        MenuItem item = menuItemWithLargePrice("Latte", new BigDecimal("4.50"));
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        Order result = orderService.placeOrder(null, "Bob", List.of(1L), List.of("LARGE"), List.of(1), null);
-
-        assertThat(result.getTotalPrice()).isEqualByComparingTo("4.50");
+    private static Order order(User customer, OrderStatus status) {
+        Order order = new Order(customer, customer == null ? "Guest" : null, status, BigDecimal.TEN, false);
+        order.setId(1L);
+        order.setLastStatusChange(TODAY.atTime(9, 0));
+        return order;
     }
 
-    @Test
-    void placeOrder_multipleItems_sumsTotal() {
-        MenuItem item1 = menuItemWithRegularPrice("Latte", new BigDecimal("3.00"));
-        MenuItem item2 = menuItemWithRegularPrice("Muffin", new BigDecimal("2.00"));
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item1));
-        when(menuItemRepository.findById(2L)).thenReturn(Optional.of(item2));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        Order result = orderService.placeOrder(null, "Bob",
-                List.of(1L, 2L), List.of("regular", "regular"), List.of(2, 3), null);
-
-        // 3.00*2 + 2.00*3 = 12.00
-        assertThat(result.getTotalPrice()).isEqualByComparingTo("12.00");
-    }
-
-    @Test
-    void placeOrder_itemNotFound_throws() {
-        when(menuItemRepository.findById(99L)).thenReturn(Optional.empty());
-
-        assertThatThrownBy(() ->
-                orderService.placeOrder(null, "Guest", List.of(99L), List.of("regular"), List.of(1), null))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("Item not found");
-    }
-
-    @Test
-    void placeOrder_itemNotAvailable_throws() {
-        MenuItem item = new MenuItem("OldCoffee", "desc", "url", BigDecimal.ONE, false, "drinks", 0);
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item));
-
-        assertThatThrownBy(() ->
-                orderService.placeOrder(null, "Guest", List.of(1L), List.of("regular"), List.of(1), null))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("not available");
-    }
-
-    @Test
-    void placeOrder_requestedSizeNotOnItem_throws() {
-        // item only has large price, request regular
-        MenuItem item = menuItemWithLargePrice("Latte", new BigDecimal("4.50"));
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item));
-
-        assertThatThrownBy(() ->
-                orderService.placeOrder(null, "Guest", List.of(1L), List.of("regular"), List.of(1), null))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("does not have size");
-    }
-
-    // ── updateOrderStatus / validateStatusTransition ──────────────────────────
-
-    @Test
-    void updateOrderStatus_newToAccepted_succeeds() {
-        Order order = orderWithStatus(OrderStatus.NEW);
+    private void stored(Order order) {
         when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        Order result = orderService.updateOrderStatus(1L, OrderStatus.ACCEPTED);
-
-        assertThat(result.getStatus()).isEqualTo(OrderStatus.ACCEPTED);
     }
 
-    @Test
-    void updateOrderStatus_newToCancelled_succeeds() {
-        Order order = orderWithStatus(OrderStatus.NEW);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+    @Nested
+    class PlacingAnOrder {
 
-        Order result = orderService.updateOrderStatus(1L, OrderStatus.CANCELLED);
+        @Test
+        void totalIsTheSumOfMenuPricesTimesQuantities() {
+            onMenu(1L, drink("Latte", true));
+            onMenu(2L, drink("Mocha", true));
+            saveReturnsTheOrder();
 
-        assertThat(result.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+            Order order = orderService.placeOrder(null, "Bob", List.of(1L, 2L), List.of("Regular", "Large"),
+                    List.of(2, 1), null);
+
+            assertThat(order.getTotalPrice()).isEqualByComparingTo("8.00");
+            assertThat(order.getStatus()).isEqualTo(OrderStatus.NEW);
+            assertThat(order.getItemCount()).isEqualTo(3);
+            assertThat(order.getItems()).extracting(OrderItem::getSize).containsExactly("Regular", "Large");
+            assertThat(order.getItems()).extracting(OrderItem::getUnitPrice)
+                    .containsExactly(new BigDecimal("2.50"), new BigDecimal("3.00"));
+        }
+
+        @Test
+        void guestOrderKeepsTheGuestName() {
+            onMenu(1L, drink("Latte", true));
+            saveReturnsTheOrder();
+
+            Order order = orderService.placeOrder(null, "  Bob ", List.of(1L), List.of("Regular"), List.of(1), null);
+
+            assertThat(order.getCustomer()).isNull();
+            assertThat(order.getGuestName()).isEqualTo("Bob");
+        }
+
+        @Test
+        void customerOrderIsLinkedToTheirAccount() {
+            User alice = customer(0);
+            onMenu(1L, drink("Latte", true));
+            saveReturnsTheOrder();
+
+            Order order = orderService.placeOrder(alice, null, List.of(1L), List.of("Regular"), List.of(1), null);
+
+            assertThat(order.getCustomer()).isSameAs(alice);
+            assertThat(order.getGuestName()).isNull();
+        }
+
+        @Test
+        void sizeIsMatchedIgnoringCase() {
+            onMenu(1L, drink("Latte", true));
+            saveReturnsTheOrder();
+
+            Order order = orderService.placeOrder(null, "Bob", List.of(1L), List.of("LARGE"), List.of(1), null);
+
+            assertThat(order.getTotalPrice()).isEqualByComparingTo("3.00");
+            assertThat(order.getItems().get(0).getSize()).isEqualTo("Large");
+        }
+
+        @Test
+        void sizeTheDrinkIsNotSoldInIsRejectedAndNothingIsSaved() {
+            onMenu(1L, drink("Latte", true));
+
+            assertThatThrownBy(() -> orderService.placeOrder(null, "Bob", List.of(1L), List.of("Medium"), List.of(1), null))
+                    .isInstanceOf(InvalidOrderRequestException.class)
+                    .hasMessageContaining("Latte is not sold in size 'Medium'")
+                    .hasMessageContaining("[Regular, Large]");
+            verify(orderRepository, never()).save(any());
+        }
+
+        @Test
+        void unknownMenuItemIsRejected() {
+            when(menuItemRepository.findById(99L)).thenReturn(Optional.empty());
+
+            assertThatThrownBy(() -> orderService.placeOrder(null, "Bob", List.of(99L), List.of("Regular"), List.of(1), null))
+                    .isInstanceOf(MenuItemNotFoundException.class);
+            verify(orderRepository, never()).save(any());
+        }
+
+        @Test
+        void unavailableDrinkIsRejected() {
+            onMenu(1L, drink("Latte", false));
+
+            assertThatThrownBy(() -> orderService.placeOrder(null, "Bob", List.of(1L), List.of("Regular"), List.of(1), null))
+                    .isInstanceOf(MenuItemUnavailableException.class)
+                    .hasMessage("Latte is not available right now");
+        }
+
+        @Test
+        void guestOrderWithoutANameIsRejected() {
+            assertThatThrownBy(() -> orderService.placeOrder(null, " ", List.of(1L), List.of("Regular"), List.of(1), null))
+                    .isInstanceOf(InvalidOrderRequestException.class)
+                    .hasMessageContaining("guestName");
+            verifyNoInteractions(menuItemRepository, orderRepository);
+        }
+
+        @Test
+        void listsOfDifferentLengthsAreRejected() {
+            assertThatThrownBy(() -> orderService.placeOrder(null, "Bob", List.of(1L, 2L), List.of("Regular"), List.of(1), null))
+                    .isInstanceOf(InvalidOrderRequestException.class)
+                    .hasMessageContaining("same length");
+        }
+
+        @Test
+        void emptyBasketIsRejected() {
+            assertThatThrownBy(() -> orderService.placeOrder(null, "Bob", List.of(), List.of(), List.of(), null))
+                    .isInstanceOf(InvalidOrderRequestException.class);
+        }
+
+        @Test
+        void quantityBelowOneIsRejected() {
+            onMenu(1L, drink("Latte", true));
+
+            assertThatThrownBy(() -> orderService.placeOrder(null, "Bob", List.of(1L), List.of("Regular"), List.of(0), null))
+                    .isInstanceOf(InvalidOrderRequestException.class);
+            verify(orderRepository, never()).save(any());
+        }
     }
 
-    @Test
-    void updateOrderStatus_acceptedToPreparing_succeeds() {
-        Order order = orderWithStatus(OrderStatus.ACCEPTED);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+    @Nested
+    class PickupTimes {
 
-        assertThat(orderService.updateOrderStatus(1L, OrderStatus.PREPARING).getStatus())
-                .isEqualTo(OrderStatus.PREPARING);
+        private Order placeAt(LocalTime now, LocalTime pickup) {
+            return serviceAt(now).placeOrder(null, "Bob", List.of(1L), List.of("Regular"), List.of(1), pickup);
+        }
+
+        @Test
+        void validPickupTimeMakesAnAdvanceOrder() {
+            onMenu(1L, drink("Latte", true));
+            saveReturnsTheOrder();
+
+            Order order = placeAt(LocalTime.of(10, 0), LocalTime.of(10, 30));
+
+            assertThat(order.getPickupTime()).isEqualTo(LocalTime.of(10, 30));
+            assertThat(order.isAdvanceOrder()).isTrue();
+        }
+
+        @Test
+        void noPickupTimeMeansAsSoonAsPossible() {
+            onMenu(1L, drink("Latte", true));
+            saveReturnsTheOrder();
+
+            Order order = placeAt(LocalTime.of(10, 0), null);
+
+            assertThat(order.getPickupTime()).isNull();
+            assertThat(order.isAdvanceOrder()).isFalse();
+        }
+
+        @Test
+        void exactlyFifteenMinutesAheadIsAccepted() {
+            onMenu(1L, drink("Latte", true));
+            saveReturnsTheOrder();
+
+            assertThat(placeAt(LocalTime.of(10, 0), LocalTime.of(10, 15)).getPickupTime())
+                    .isEqualTo(LocalTime.of(10, 15));
+        }
+
+        @Test
+        void lessThanFifteenMinutesAheadIsRejected() {
+            assertThatThrownBy(() -> placeAt(LocalTime.of(10, 0), LocalTime.of(10, 5)))
+                    .isInstanceOf(InvalidOrderRequestException.class)
+                    .hasMessageContaining("at least 15 minutes from now (earliest: 10:15)");
+        }
+
+        @ParameterizedTest
+        @CsvSource({"04:59", "23:01", "03:00"})
+        void timesOutsideOpeningHoursAreRejected(LocalTime pickup) {
+            assertThatThrownBy(() -> placeAt(LocalTime.of(10, 0), pickup))
+                    .isInstanceOf(InvalidOrderRequestException.class)
+                    .hasMessageContaining("between 05:00 and 23:00");
+        }
+
+        @Test
+        void lateAtNightAnEarlierTimeTodayIsNotAccepted() {
+            // At 23:50, now + 15 minutes wraps round to 00:05. Before the fix, 22:00 looked
+            // "later than 00:05" and a pickup time in the past was accepted.
+            assertThatThrownBy(() -> placeAt(LocalTime.of(23, 50), LocalTime.of(22, 0)))
+                    .isInstanceOf(InvalidOrderRequestException.class)
+                    .hasMessage("No pickup times are left today");
+        }
+
+        @Test
+        void timeInThePastIsRejected() {
+            assertThatThrownBy(() -> placeAt(LocalTime.of(14, 0), LocalTime.of(9, 0)))
+                    .isInstanceOf(InvalidOrderRequestException.class);
+        }
     }
 
-    @Test
-    void updateOrderStatus_preparingToReady_succeeds() {
-        Order order = orderWithStatus(OrderStatus.PREPARING);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+    @Nested
+    class ChangingStatus {
 
-        assertThat(orderService.updateOrderStatus(1L, OrderStatus.READY).getStatus())
-                .isEqualTo(OrderStatus.READY);
+        @ParameterizedTest
+        @CsvSource({"NEW, ACCEPTED", "ACCEPTED, PREPARING", "PREPARING, READY"})
+        void allowedMoveIsSavedWithTheTimeOfTheChange(OrderStatus from, OrderStatus to) {
+            stored(order(null, from));
+            saveReturnsTheOrder();
+
+            Order updated = orderService.updateOrderStatus(1L, to);
+
+            assertThat(updated.getStatus()).isEqualTo(to);
+            assertThat(updated.getLastStatusChange()).isEqualTo(TODAY.atTime(10, 0));
+            assertThat(updated.isArchived()).isFalse();
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = OrderStatus.class, names = {"NEW", "ACCEPTED", "PREPARING", "READY"})
+        void cancellingAnActiveOrderArchivesIt(OrderStatus from) {
+            stored(order(null, from));
+            saveReturnsTheOrder();
+
+            Order updated = orderService.updateOrderStatus(1L, OrderStatus.CANCELLED);
+
+            assertThat(updated.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+            assertThat(updated.isArchived()).isTrue();
+        }
+
+        @Test
+        void skippingAStepIsRejectedAndNothingIsSaved() {
+            stored(order(null, OrderStatus.NEW));
+
+            assertThatThrownBy(() -> orderService.updateOrderStatus(1L, OrderStatus.READY))
+                    .isInstanceOf(InvalidOrderStatusException.class)
+                    .hasMessageContaining("Cannot change status from NEW to READY");
+            verify(orderRepository, never()).save(any());
+        }
+
+        @ParameterizedTest
+        @CsvSource({"COLLECTED, NEW", "COLLECTED, CANCELLED", "CANCELLED, ACCEPTED", "CANCELLED, COLLECTED"})
+        void finishedOrdersCannotChange(OrderStatus from, OrderStatus to) {
+            stored(order(null, from));
+
+            assertThatThrownBy(() -> orderService.updateOrderStatus(1L, to))
+                    .isInstanceOf(InvalidOrderStatusException.class)
+                    .hasMessageContaining("already " + from);
+        }
+
+        @Test
+        void askingForTheCurrentStatusChangesNothing() {
+            Order order = order(null, OrderStatus.PREPARING);
+            stored(order);
+
+            assertThat(orderService.updateOrderStatus(1L, OrderStatus.PREPARING)).isSameAs(order);
+            verify(orderRepository, never()).save(any());
+        }
+
+        @Test
+        void unknownOrderIsReported() {
+            when(orderRepository.findById(99L)).thenReturn(Optional.empty());
+
+            assertThatThrownBy(() -> orderService.updateOrderStatus(99L, OrderStatus.ACCEPTED))
+                    .isInstanceOf(OrderNotFoundException.class)
+                    .hasMessageContaining("99");
+        }
+
+        @Test
+        void missingStatusIsRejected() {
+            assertThatThrownBy(() -> orderService.updateOrderStatus(1L, null))
+                    .isInstanceOf(InvalidOrderRequestException.class);
+            verifyNoInteractions(orderRepository);
+        }
     }
 
-    @Test
-    void updateOrderStatus_readyToCollected_succeeds() {
-        Order order = orderWithStatus(OrderStatus.READY);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+    @Nested
+    class LoyaltyStamps {
 
-        assertThat(orderService.updateOrderStatus(1L, OrderStatus.COLLECTED).getStatus())
-                .isEqualTo(OrderStatus.COLLECTED);
+        @Test
+        void collectingAnOrderArchivesItAndAddsAStamp() {
+            User alice = customer(3);
+            stored(order(alice, OrderStatus.READY));
+            saveReturnsTheOrder();
+
+            Order updated = orderService.updateOrderStatus(1L, OrderStatus.COLLECTED);
+
+            assertThat(updated.isArchived()).isTrue();
+            assertThat(alice.getLoyaltyCount()).isEqualTo(4);
+            assertThat(alice.getTotalCompletedOrders()).isEqualTo(1);
+            verify(userRepository).save(alice);
+        }
+
+        @Test
+        void theNinthStampCompletesTheCardAndTheCountStartsAgain() {
+            User alice = customer(LOYALTY_BUY_COUNT - 1);
+            stored(order(alice, OrderStatus.READY));
+            saveReturnsTheOrder();
+
+            orderService.updateOrderStatus(1L, OrderStatus.COLLECTED);
+
+            assertThat(alice.getLoyaltyCount()).isZero();
+        }
+
+        @Test
+        void guestsDoNotCollectStamps() {
+            stored(order(null, OrderStatus.READY));
+            saveReturnsTheOrder();
+
+            orderService.updateOrderStatus(1L, OrderStatus.COLLECTED);
+
+            verifyNoInteractions(userRepository);
+        }
+
+        @Test
+        void aCancelledOrderEarnsNoStamp() {
+            User alice = customer(3);
+            stored(order(alice, OrderStatus.READY));
+            saveReturnsTheOrder();
+
+            orderService.updateOrderStatus(1L, OrderStatus.CANCELLED);
+
+            assertThat(alice.getLoyaltyCount()).isEqualTo(3);
+            verifyNoInteractions(userRepository);
+        }
     }
 
-    @Test
-    void updateOrderStatus_newToPreparing_throws() {
-        Order order = orderWithStatus(OrderStatus.NEW);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+    @Nested
+    class Queries {
 
-        assertThatThrownBy(() -> orderService.updateOrderStatus(1L, OrderStatus.PREPARING))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("Cannot change status");
-    }
+        @Test
+        void activeOrdersAreNewAcceptedPreparingAndReady() {
+            List<Order> active = List.of(order(null, OrderStatus.NEW));
+            when(orderRepository.findByStatusIn(OrderStatus.ACTIVE)).thenReturn(active);
 
-    @Test
-    void updateOrderStatus_collectedToAny_throws() {
-        Order order = orderWithStatus(OrderStatus.COLLECTED);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+            assertThat(orderService.getActiveOrders()).isEqualTo(active);
+        }
 
-        assertThatThrownBy(() -> orderService.updateOrderStatus(1L, OrderStatus.CANCELLED))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("Cannot change status");
-    }
+        @Test
+        void customerSeesTheirOwnOrders() {
+            User alice = customer(0);
+            List<Order> orders = List.of(order(alice, OrderStatus.COLLECTED));
+            when(orderRepository.findByCustomer(alice)).thenReturn(orders);
 
-    @Test
-    void updateOrderStatus_cancelledToAny_throws() {
-        Order order = orderWithStatus(OrderStatus.CANCELLED);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+            assertThat(orderService.getOrdersForCustomer(alice)).isEqualTo(orders);
+        }
 
-        assertThatThrownBy(() -> orderService.updateOrderStatus(1L, OrderStatus.ACCEPTED))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("Cannot change status");
-    }
+        @Test
+        void orderIsFoundById() {
+            Order order = order(null, OrderStatus.NEW);
+            stored(order);
 
-    @Test
-    void updateOrderStatus_orderNotFound_throws() {
-        when(orderRepository.findById(99L)).thenReturn(Optional.empty());
+            assertThat(orderService.getOrderById(1L)).isSameAs(order);
+        }
 
-        assertThatThrownBy(() -> orderService.updateOrderStatus(99L, OrderStatus.ACCEPTED))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("Order not found");
-    }
+        @Test
+        void missingOrderIsReported() {
+            when(orderRepository.findById(5L)).thenReturn(Optional.empty());
 
-    @Test
-    void updateOrderStatus_setsLastStatusChange() {
-        Order order = orderWithStatus(OrderStatus.NEW);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        Order result = orderService.updateOrderStatus(1L, OrderStatus.ACCEPTED);
-
-        assertThat(result.getLastStatusChange()).isNotNull();
-    }
-
-    // ── handleLoyalty (tested via updateOrderStatus with COLLECTED) ───────────
-
-    @Test
-    void handleLoyalty_incrementsCompletedOrdersAndLoyaltyCount() {
-        User customer = User.builder().email("c@test.com").name("C").role(Role.CUSTOMER).build();
-        customer.setLoyaltyCount(3);
-        customer.setTotalCompletedOrders(5);
-        Order order = orderWithCustomerAndStatus(customer, OrderStatus.READY);
-
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        orderService.updateOrderStatus(1L, OrderStatus.COLLECTED);
-
-        assertThat(customer.getLoyaltyCount()).isEqualTo(4);
-        assertThat(customer.getTotalCompletedOrders()).isEqualTo(6);
-        verify(userRepository).save(customer);
-    }
-
-    @Test
-    void handleLoyalty_resetsCountAtThreshold() {
-        User customer = User.builder().email("c@test.com").name("C").role(Role.CUSTOMER).build();
-        customer.setLoyaltyCount(8); // one away from threshold of 9
-        Order order = orderWithCustomerAndStatus(customer, OrderStatus.READY);
-
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        orderService.updateOrderStatus(1L, OrderStatus.COLLECTED);
-
-        assertThat(customer.getLoyaltyCount()).isEqualTo(0);
-    }
-
-    @Test
-    void handleLoyalty_guestOrder_skipsLoyalty() {
-        Order order = orderWithStatus(OrderStatus.READY); // no customer
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        orderService.updateOrderStatus(1L, OrderStatus.COLLECTED);
-
-        verify(userRepository, never()).save(any());
-    }
-
-    // ── query methods ─────────────────────────────────────────────────────────
-
-    @Test
-    void getOrderForCustomer_returnsCustomerOrders() {
-        User customer = User.builder().email("c@test.com").name("C").role(Role.CUSTOMER).build();
-        List<Order> expected = List.of(orderWithStatus(OrderStatus.NEW));
-        when(orderRepository.findByCustomer(customer)).thenReturn(expected);
-
-        assertThat(orderService.getOrderForCustomer(customer)).isEqualTo(expected);
-    }
-
-    @Test
-    void getActiveOrderForStaff_returnsActiveOrders() {
-        List<Order> expected = List.of(orderWithStatus(OrderStatus.NEW));
-        when(orderRepository.findByStatusIn(any())).thenReturn(expected);
-
-        assertThat(orderService.getActiveOrderForStaff()).isEqualTo(expected);
-    }
-
-    @Test
-    void getOrderById_found_returnsOrder() {
-        Order order = orderWithStatus(OrderStatus.NEW);
-        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
-
-        assertThat(orderService.getOrderById(1L)).isEqualTo(order);
-    }
-
-    @Test
-    void getOrderById_notFound_throws() {
-        when(orderRepository.findById(99L)).thenReturn(Optional.empty());
-
-        assertThatThrownBy(() -> orderService.getOrderById(99L))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("Order not found");
-    }
-
-    // ── pickupTime validation ─────────────────────────────────────────────────
-
-    @Test
-    void placeOrder_withValidPickupTime_setsPickupTimeAndAdvanceOrder() {
-        LocalTime fixedNow = LocalTime.of(10, 0);
-        LocalTime pickupTime = LocalTime.of(10, 30);
-
-        MenuItem item = menuItemWithRegularPrice("Latte", new BigDecimal("3.50"));
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        try (MockedStatic<LocalTime> mocked = mockStatic(LocalTime.class, CALLS_REAL_METHODS)) {
-            mocked.when(LocalTime::now).thenReturn(fixedNow);
-
-            Order result = orderService.placeOrder(null, "Alice", List.of(1L), List.of("regular"), List.of(1), pickupTime);
-
-            assertThat(result.getPickupTime()).isEqualTo(pickupTime);
-            assertThat(result.isAdvanceOrder()).isTrue();
+            assertThatThrownBy(() -> orderService.getOrderById(5L)).isInstanceOf(OrderNotFoundException.class);
         }
     }
 
     @Test
-    void placeOrder_withNullPickupTime_doesNotSetAdvanceOrder() {
-        MenuItem item = menuItemWithRegularPrice("Latte", new BigDecimal("3.50"));
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+    void changesUseTheInjectedClock() {
+        stored(order(null, OrderStatus.NEW));
+        saveReturnsTheOrder();
 
-        Order result = orderService.placeOrder(null, "Alice", List.of(1L), List.of("regular"), List.of(1), null);
+        LocalDateTime changed = serviceAt(LocalTime.of(16, 45)).updateOrderStatus(1L, OrderStatus.ACCEPTED)
+                .getLastStatusChange();
 
-        assertThat(result.getPickupTime()).isNull();
-        assertThat(result.isAdvanceOrder()).isFalse();
-    }
-
-    @Test
-    void placeOrder_pickupTimeBeforeOpeningHours_throws() {
-        LocalTime fixedNow = LocalTime.of(10, 0);
-        LocalTime pickupTime = LocalTime.of(3, 0); // 3 AM — before 5 AM opening
-
-        try (MockedStatic<LocalTime> mocked = mockStatic(LocalTime.class, CALLS_REAL_METHODS)) {
-            mocked.when(LocalTime::now).thenReturn(fixedNow);
-
-            assertThatThrownBy(() ->
-                    orderService.placeOrder(null, "Guest", List.of(), List.of(), List.of(), pickupTime))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("Pickup time must be between");
-        }
-    }
-
-    @Test
-    void placeOrder_pickupTimeAfterClosingHours_throws() {
-        LocalTime fixedNow = LocalTime.of(10, 0);
-        LocalTime pickupTime = LocalTime.of(23, 30); // 11:30 PM — after 11 PM closing
-
-        try (MockedStatic<LocalTime> mocked = mockStatic(LocalTime.class, CALLS_REAL_METHODS)) {
-            mocked.when(LocalTime::now).thenReturn(fixedNow);
-
-            assertThatThrownBy(() ->
-                    orderService.placeOrder(null, "Guest", List.of(), List.of(), List.of(), pickupTime))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("Pickup time must be between");
-        }
-    }
-
-    @Test
-    void placeOrder_pickupTimeTooEarlyFromNow_throws() {
-        LocalTime fixedNow = LocalTime.of(10, 0);
-        LocalTime pickupTime = LocalTime.of(10, 5); // only 5 min ahead — less than 15
-
-        try (MockedStatic<LocalTime> mocked = mockStatic(LocalTime.class, CALLS_REAL_METHODS)) {
-            mocked.when(LocalTime::now).thenReturn(fixedNow);
-
-            assertThatThrownBy(() ->
-                    orderService.placeOrder(null, "Guest", List.of(), List.of(), List.of(), pickupTime))
-                    .isInstanceOf(RuntimeException.class)
-                    .hasMessageContaining("at least 15 minutes from now");
-        }
-    }
-
-    @Test
-    void placeOrder_pickupTimeExactlyAtMinimum_succeeds() {
-        LocalTime fixedNow = LocalTime.of(10, 0);
-        LocalTime pickupTime = LocalTime.of(10, 15); // exactly 15 min ahead
-
-        MenuItem item = menuItemWithRegularPrice("Latte", new BigDecimal("3.50"));
-        when(menuItemRepository.findById(1L)).thenReturn(Optional.of(item));
-        when(orderRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-
-        try (MockedStatic<LocalTime> mocked = mockStatic(LocalTime.class, CALLS_REAL_METHODS)) {
-            mocked.when(LocalTime::now).thenReturn(fixedNow);
-
-            Order result = orderService.placeOrder(null, "Alice", List.of(1L), List.of("regular"), List.of(1), pickupTime);
-
-            assertThat(result.getPickupTime()).isEqualTo(pickupTime);
-        }
+        assertThat(changed).isEqualTo(TODAY.atTime(16, 45));
     }
 }
